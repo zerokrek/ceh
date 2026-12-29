@@ -1,0 +1,153 @@
+name: CEH FCM Preview
+on:
+  push:
+    branches: [android-fcm-preview-14]
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Build isolated Firebase diagnostic
+        run: |
+          mkdir -p app
+          cat >app/build.gradle <<'CEH_END'
+          plugins {
+              id 'com.android.application' version '8.7.3'
+          }
+          android {
+              buildToolsVersion "35.0.0"
+              namespace 'ru.danilova.ceh'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'ru.danilova.ceh.preview'
+                  minSdk 24
+                  targetSdk 35
+                  versionCode 4
+                  versionName '1.4-preview'
+              }
+              buildFeatures { buildConfig true }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies {
+              implementation platform('com.google.firebase:firebase-bom:34.4.0')
+              implementation 'com.google.firebase:firebase-messaging'
+          }
+          CEH_END
+          mkdir -p app/src/main
+          cat >app/src/main/AndroidManifest.xml <<'CEH_END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+           <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+           <uses-permission android:name="android.permission.INTERNET"/>
+           <application android:name="ru.danilova.ceh.Start" android:allowBackup="false" android:usesCleartextTraffic="false" android:label="ЦЕХ FCM" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+            <activity android:name="ru.danilova.ceh.Main" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden">
+             <intent-filter>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+             </intent-filter>
+            </activity>
+           </application>
+          </manifest>
+          CEH_END
+          mkdir -p app/src/main/java/ru/danilova/ceh
+          cat >app/src/main/java/ru/danilova/ceh/Main.java <<'CEH_END'
+          package ru.danilova.ceh;
+          import android.app.*;
+          import android.os.*;
+          import android.widget.*;
+          import android.content.*;
+          import java.io.*;
+          import org.json.*;
+          import com.google.firebase.*;
+          import com.google.firebase.messaging.FirebaseMessaging;
+          public class Main extends Activity {
+           TextView text;
+           public void onCreate(Bundle b){
+           super.onCreate(b);
+           if(Build.VERSION.SDK_INT>=33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=0)
+           requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},1);
+           LinearLayout box=new LinearLayout(this); box.setOrientation(1); box.setPadding(48,140,48,96);
+           TextView title=new TextView(this); title.setTextSize(25); title.setText("ЦЕХ  /  Проверка Firebase"); box.addView(title);
+           text=new TextView(this); text.setTextIsSelectable(true); text.setPadding(0,40,0,40); box.addView(text);
+           Button btn=new Button(this); btn.setText("Выбрать google-services.json"); box.addView(btn);
+           btn.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),2));
+           ScrollView s=new ScrollView(this);s.addView(box);setContentView(s);
+           String data=getSharedPreferences("config",0).getString("json",null);
+           if(data!=null) connect(data); else text.setText("Выберите файл Firebase из загрузок телефона.");
+           }
+           protected void onActivityResult(int request,int result,Intent i){
+           super.onActivityResult(request,result,i);
+           if(request!=2||result!=RESULT_OK||i==null)return;
+           try(InputStream in=getContentResolver().openInputStream(i.getData())){
+           ByteArrayOutputStream buf=new ByteArrayOutputStream();byte[] part=new byte[4096];int n;
+           while((n=in.read(part))!=-1){if(buf.size()+n>65536)throw new IOException();buf.write(part,0,n);}
+           connect(buf.toString("UTF-8"));
+           }catch(Exception e){text.setText("Не удалось прочитать файл.");}
+           }
+           void connect(String data){
+           try{
+           if(((Start)getApplication()).init(data)){
+           getSharedPreferences("config",0).edit().putString("json",data).apply();
+           text.setText("Регистрация устройства…");
+           FirebaseMessaging.getInstance().getToken().addOnCompleteListener(this,r->text.setText(r.isSuccessful()?"Скопируйте токен в Firebase для теста и сверните приложение.\n\n"+r.getResult():"Ошибка регистрации: "+r.getException()));
+           return;
+           }
+           }catch(Exception e){}
+           text.setText("Проверьте файл Firebase для ЦЕХ Preview.");
+           }
+          }
+          CEH_END
+          mkdir -p app/src/main/java/ru/danilova/ceh
+          cat >app/src/main/java/ru/danilova/ceh/Start.java <<'CEH_END'
+          package ru.danilova.ceh;
+          import com.google.firebase.*;
+          import org.json.*;
+          public class Start extends android.app.Application {
+           public void onCreate(){
+           super.onCreate();
+           String data=getSharedPreferences("config",0).getString("json",null);
+           if(data!=null)try{init(data);}catch(Exception ignored){}
+           }
+           boolean init(String data)throws Exception {
+           JSONObject root=new JSONObject(data),p=root.getJSONObject("project_info");
+           if(!"danilova-ceh".equals(p.getString("project_id")))throw new JSONException("project");
+           JSONArray clients=root.getJSONArray("client");
+           for(int k=0;k<clients.length();k++){
+           JSONObject client=clients.getJSONObject(k),info=client.getJSONObject("client_info");
+           if(!getPackageName().equals(info.getJSONObject("android_client_info").getString("package_name")))continue;
+           FirebaseOptions opts=new FirebaseOptions.Builder().setApplicationId(info.getString("mobilesdk_app_id")).setProjectId(p.getString("project_id")).setGcmSenderId(p.getString("project_number")).setApiKey(client.getJSONArray("api_key").getJSONObject(0).getString("current_key")).build();
+           if(FirebaseApp.getApps(this).isEmpty())FirebaseApp.initializeApp(this,opts);
+           return true;
+           }
+           return false;
+           }
+          }
+          CEH_END
+          mkdir -p .
+          cat >gradle.properties <<'CEH_END'
+          android.useAndroidX=true
+          CEH_END
+          mkdir -p .
+          cat >settings.gradle <<'CEH_END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'CehPreview'
+          include ':app'
+          CEH_END
+          gradle --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk CEH-FCM.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify CEH-FCM.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CEH-FCM
+          path: CEH-FCM.apk
+          retention-days: 7
